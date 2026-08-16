@@ -13,7 +13,7 @@ Parsing strategy (linear traversal, no filemarks on disk):
 
 import itertools
 import logging
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import BinaryIO, Self, TextIO
 
@@ -186,28 +186,76 @@ class StreamInfo:
 # TODO: Move to common classes
 @dataclass(kw_only=False)
 class StreamAccess:
-	header: StreamHeader
-
 	source: BinaryIO
-	_valid: bool | None = field(default=True, init=False, compare=False)
+
+	header: StreamHeader
+	file_offset: int
+
+	_valid: bool = field(default=True, init=False, compare=False)
+
+	_data_reader: '_DataReader | None' = field(default=None, init=False, compare=False)
 
 	@property
 	def size(self) -> int:
 		return self.header.length
 
-	def data_access(self) -> Callable[..., bytes]:
+	class _DataReader(BinaryIO):
+		_source: BinaryIO
+		_section: tuple[int, int]
+
+		_closed: bool = False
+		_offset: int = 0
+
+		@property
+		def closed(self) -> bool:
+			return self._closed
+
+		def __init__(self, source: BinaryIO, offset: int, size: int):
+			if offset < 0 or size < 0:
+				raise ValueError
+			self._source = source
+			self._section = (offset, offset + size)
+
+		def tell(self) -> int:
+			if self._closed:
+				raise IOError("Closed file")
+			return self._offset
+
+		def seek(self, offset: int) -> int: # TODO: Add whence
+			if self._closed:
+				raise IOError("Closed file")
+			self._offset = min(offset, self._section[1] - self._section[0])
+			return self._offset
+
+		def read(self, size: int | None =None) -> bytes:
+			if size is not None and size < 0:
+				raise ValueError
+			if self._closed:
+				raise IOError("Closed file")
+
+			pos = self._section[0] + self._offset
+			remain = self._section[1] - pos
+			size = min(size, remain) if size is not None else remain
+			self._source.seek(pos)
+			data = self._source.read(size)
+			self._offset += len(data)
+			return data
+
+		def close(self) -> None:
+			self._closed = True
+
+	def open(self) -> _DataReader:
 		if not self._valid:
 			raise IOError("Data is no longer available")
-		self._valid = None
+		if self._data_reader is not None and not self._data_reader.closed:
+			raise IOError("Already opened")
+		self._data_reader = StreamAccess._DataReader(self.source, self.file_offset, self.size)
+		return self._data_reader
 
-		offset = 0
-		def read(size: int =-1) -> bytes:
-			assert self._valid is None
-			remain = self.size - offset
-			size = min(size, remain) if size >= 0 else remain
-			return self.source.read(size)
-
-		return read
+	def close(self) -> None:
+		if self._data_reader is not None:
+			self._data_reader.close()
+		self._valid = False
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -269,7 +317,7 @@ def _dblk_stream_accessor(
 		try:
 			raw_hdr = _read_exact(f, STREAM_HDR_SIZE)
 		except EOFError as error:
-			_log.error("Reached end when reading stream header")
+			_log.error("Unexpected EOF when reading stream header")
 			_log.error(error)
 			raise
 
@@ -291,9 +339,8 @@ def _dblk_stream_accessor(
 
 #		stream_data = _read_exact(f, stream_hdr.length) if stream_hdr.length <= 256 else None
 #		info = StreamInfo.from_header(stream_hdr, stream_data, file_offset=pos)
-		stream_access = StreamAccess(stream_hdr, f)
+		stream_access = StreamAccess(f, stream_hdr, data_offset)
 		yield stream_access
-		stream_access._valid = False
 
 		# Non-SPAD stream: skip header + declared data length,
 		# then realign to 4-byte boundary for the next stream header.
@@ -333,8 +380,8 @@ def mtf_dblk_parser(
 	if header_in is None:
 		header_in = backup_in
 
-	# ── Phase 1: Read MTF_TAPE at offset 0 ──
-	header_in.seek(0)
+	# ── Phase 1: Read MTF_TAPE fixed size part ──
+	header_pos = header_in.tell()
 	try:
 		raw_data = _read_exact(header_in, TAPE_HEADER_SIZE)
 	except EOFError:
@@ -354,11 +401,13 @@ def mtf_dblk_parser(
 	sfmb_size = tape_dblk.sfmb_size         # Soft Filemark Block Size
 
 	# ── Phase 2: Traverse through DBLKs ──
+	if backup_in is header_in:
+		backup_in.seek(header_pos)
 	pos = backup_in.tell()
 
 	for i in itertools.count(1):
 		try:
-			raw_data = _read_exact(backup_in, flb_size) # BUG: May end a bit early for truncated file
+			raw_data = _read_exact(backup_in, flb_size) # BUG: May read too much and end a bit early for truncated file
 		except EOFError as error:
 			_log.warning("Reached end when reading next DBLK:")
 			_log.warning(error)
@@ -394,7 +443,7 @@ def mtf_dblk_parser(
 			backup_in.seek(-1, 1) # HACK
 			_read_exact(backup_in, 1) # Ensure stream completeness
 		except EOFError:
-			_log.error("Reached end when skipping streams")
+			_log.error("Unexpected EOF when skipping streams")
 			raise
 
 		pos = backup_in.tell()
@@ -439,7 +488,7 @@ def inspect_mtf_dblk_streaming(
 		stream_infos = list[StreamInfo]()
 		try:
 			for stream_access in stream_accessor:
-				stream_data = stream_access.data_access()() if stream_access.size <= 256 else None
+				stream_data = stream_access.open().read() if stream_access.size <= 256 else None
 				stream_infos.append(StreamInfo.from_header(stream_access.header, stream_data))
 		except EOFError:
 			ended = True
