@@ -315,7 +315,7 @@ class MtFile:
 	stays open until :meth:`close` for later data access.
 	"""
 
-	def __init__(self, file, mode: str = "r", *, strict: bool = False):
+	def __init__(self, file, mode: str = "r", *, strict: bool = False, header=None):
 		if mode != "r":
 			raise ValueError("MtFile requires mode 'r'")
 
@@ -327,6 +327,8 @@ class MtFile:
 			self._file = file
 			self.filename = getattr(file, "name", None)
 			self._should_close = False
+
+		self._header = open(header, 'rb') if header is not None else None
 
 		self._lock = threading.RLock()
 		self.filelist: list[MtInfo] = []
@@ -340,7 +342,7 @@ class MtFile:
 		unresolved_dir_ids: set[int] = set()
 
 		try:
-			for dblk, stream_accessor in mtf_dblk_parser(self._file, strict=strict):
+			for dblk, stream_accessor in mtf_dblk_parser(self._file, strict=strict, header_in=self._header):
 				match dblk:
 					case DatasetDBLK():
 						# New Data Set: directory IDs restart at 1.
@@ -433,7 +435,10 @@ class MtFile:
 		"""Close the archive.  The object must not be used afterwards."""
 		if self._should_close:
 			self._file.close()
-		self._file = None  # type: ignore[assignment]
+		self._file = None
+
+		if self._header is not None:
+			self._header.close()
 
 	def __enter__(self) -> "MtFile":
 		return self
