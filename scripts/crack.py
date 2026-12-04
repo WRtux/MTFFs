@@ -9,12 +9,18 @@ By possible keys extracted from regions of: 0x00, 0x01 (JFIF), 0xFF (Office)
 """
 
 
-def chunked(seq, size, transform=None):
+from typing import *
+
+@overload
+def chunked[T: Sequence](seq: T, size, transform: None =None) -> Iterator[T]: ...
+@overload
+def chunked[E, T: Sequence](seq: T, size, transform: Callable[[T], E]) -> Iterator[E]: ...
+def chunked(seq: Sequence, size, transform: Callable | None =None) -> Iterator:
 	if transform is None:
 		transform = lambda chunk: chunk
 	return (transform(seq[off : off + size]) for off in range(0, len(seq), size))
 
-def valueset_map(items):
+def valueset_map[K, V](items: Iterable[tuple[K, V]]) -> dict[V, set[K]]:
 	valuesets = dict()
 	for k, v in items:
 		valuesets.setdefault(v, set()).add(k)
@@ -22,57 +28,90 @@ def valueset_map(items):
 
 
 KNOWN_HEADS = {
-	'MP4v1_g1': (0x00000014_66747970_6d703431_20131018).to_bytes(16),
-	'MP4v2':    (0x00000018_66747970_6D703432_00000000).to_bytes(16),
-	'JFIF':     (0xFFD8FFE0_00104A46_49460001_01010000).to_bytes(16),
-	'MSOffice': (0xD0CF11E0_A1B11AE1_00000000_00000000).to_bytes(16),
+	'MP4v1_g1': 0x00000014_66747970_6d703431_20131018.to_bytes(16),
+	'MP4v2':    0x00000018_66747970_6D703432_00000000.to_bytes(16),
+	'JFIF':     0xFFD8FFE0_00104A46_49460001_01010000.to_bytes(16),
+	'MSOffice': 0xD0CF11E0_A1B11AE1_00000000_00000000.to_bytes(16),
 }
 
-cand_heads_parts = tuple(
-	valueset_map((fmt, int.from_bytes(head[off:off+4])) for fmt, head in KNOWN_HEADS.items())
-	for off in range(0, 16, 4))
+PATTERN_DATA = {0x00000000.to_bytes(4), 0x01010101.to_bytes(4), 0xFFFFFFFF.to_bytes(4)}
 
+def extract_key(cipher_blocks: Sequence[bytes],
+		known_heads: Mapping[str, bytes] =KNOWN_HEADS,
+		data_cands: Set[bytes] =PATTERN_DATA):
+	assert len(cipher_blocks[0]) == len(next(iter(known_heads.values())))
+	assert len(next(iter(data_cands))) == 4
+	# TODO: Replace partition
 
-import sys
-ins = open(sys.argv[1], 'rb')
-ins.seek(0x400)
+	known_heads_values = {
+			fmt: tuple(chunked(head, 4, int.from_bytes))
+		for fmt, head in known_heads.items()}
+	cand_heads_parts = tuple(
+			valueset_map(zip(known_heads_values.keys(), part_values))
+		for part_values in zip(*known_heads_values.values()))
+	cand_values = {int.from_bytes(data) for data in data_cands}
 
-work_buffer = ins.read(0x400)
-if len(work_buffer) < 0x200: raise Exception
+	head_cipher_values = tuple(chunked(cipher_blocks[0], 4, int.from_bytes))
+	data_cipher_values_gen = lambda: (
+			tuple(chunked(blk, 4, int.from_bytes))
+		for blk in cipher_blocks[1:])
+	data_cipher_values_parts = tuple(set(part_values)
+		for part_values in zip(*data_cipher_values_gen()))
 
-cipher_blocks = list(chunked(work_buffer, 16))
-head_cipher_values = tuple(chunked(cipher_blocks[0], 4, int.from_bytes))
-cipher_values_parts = tuple(
-	{int.from_bytes(blk[off:off+4]) for blk in cipher_blocks[1:]}
-	for off in range(0, 16, 4))
+	head_cand_states = {
+			fmt: [0] * len(cand_heads_parts)
+		for fmt in known_heads.keys()}
 
-head_cand_states = {fmt: [None] * len(cand_heads_parts) for fmt in KNOWN_HEADS.keys()}
-
-data_cands = {0x00000000, 0x01010101, 0xFFFFFFFF}
-for part, cand_heads in enumerate(cand_heads_parts):
-	for data_cand in data_cands:
+	for part, cand_heads in enumerate(cand_heads_parts):
 		for head_value, fmts in cand_heads.items():
 			key_value = head_cipher_values[part] ^ head_value
-			cipher_value = data_cand ^ key_value
-			if cipher_value not in cipher_values_parts[part]: continue
-			for fmt in fmts:
-				head_cand_states[fmt][part] = 1
+			for cand_value in cand_values:
+				cipher_value = cand_value ^ key_value
+				if cipher_value in data_cipher_values_parts[part]:
+					for fmt in fmts:
+						head_cand_states[fmt][part] += 1
+
+	extract_fmt_key = lambda fmt: b''.join(
+			(cipher_value ^ head_value).to_bytes(4)
+		for cipher_value, head_value in zip(head_cipher_values, known_heads_values[fmt]))
+	key_cands = [(extract_fmt_key(fmt), fmt)
+		for fmt, st in head_cand_states.items() if all(st)]
+	return key_cands
+
+def restore_data(ins: BinaryIO, outs: BinaryIO, key: bytes):
+	key_value = int.from_bytes(key)
+	byte_num = 0
+	while buf := ins.read(len(key)):
+		byte_num += outs.write((int.from_bytes(buf) ^ key_value).to_bytes(len(buf))) # FIXME: Unaligned tail
+	return byte_num
 
 
-key = None
-for fmt, st in head_cand_states.items():
-	if all(st):
-		key = (int.from_bytes(cipher_blocks[0]) ^ int.from_bytes(KNOWN_HEADS[fmt])).to_bytes(16)
+if __name__ == '__main__':
+	import sys
+
+	ins = open(sys.argv[1], 'rb')
+	data_offset = 0x400 if len(sys.argv) < 3 else int(sys.argv[2], base=0)
+
+	ins.seek(data_offset)
+	work_buffer = ins.read(0x400)
+	if len(work_buffer) < 0x200:
+		print("Data too short")
+		sys.exit(1)
+
+	cipher_blocks = list(chunked(work_buffer, 16))
+	key_cands = extract_key(cipher_blocks)
+
+	for key, fmt in key_cands:
 		print(f"Key: {key.hex()}  ({fmt})")
 
+	if len(sys.argv) >= 4:
+		out_path = sys.argv[3]
+		if key_cands:
+			ins.seek(data_offset)
+			with open(out_path, 'wb') as outs:
+				restore_data(ins, outs, key_cands[0][0])
+			print(f"Decryption: {out_path}")
+		else:
+			print("No key extracted")
 
-if len(sys.argv) >= 3:
-	if key is not None:
-		key = int.from_bytes(key)
-		ins.seek(0x400)
-		with open(sys.argv[2], 'wb') as outs:
-			while buf := ins.read(16):
-				outs.write((int.from_bytes(buf) ^ key).to_bytes(16))
-		print(f"Decryption: {sys.argv[2]}")
-	else:
-		print("No key extracted")
+	ins.close()
