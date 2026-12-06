@@ -11,6 +11,13 @@ By possible keys extracted from regions of: 0x00, 0x01 (JFIF), 0xFF (Office)
 
 from typing import *
 
+def seq_int(seq: bytes, maxlen: int | None =None) -> int:
+	if maxlen and len(seq) > maxlen: raise ValueError
+	return int.from_bytes(seq, 'little')
+
+def seq_bytes(num: int, size: int) -> bytes:
+	return num.to_bytes(size, 'little')
+
 @overload
 def chunked[T: Sequence](seq: T, size, transform: None =None) -> Iterator[T]: ...
 @overload
@@ -44,16 +51,16 @@ def extract_key(cipher_blocks: Sequence[bytes],
 	# TODO: Replace partition
 
 	known_heads_values = {
-			fmt: tuple(chunked(head, 4, int.from_bytes))
+			fmt: tuple(chunked(head, 4, seq_int))
 		for fmt, head in known_heads.items()}
 	cand_heads_parts = tuple(
 			valueset_map(zip(known_heads_values.keys(), part_values))
 		for part_values in zip(*known_heads_values.values()))
-	cand_values = {int.from_bytes(data) for data in data_cands}
+	cand_values = {seq_int(data, 4) for data in data_cands}
 
-	head_cipher_values = tuple(chunked(cipher_blocks[0], 4, int.from_bytes))
+	head_cipher_values = tuple(chunked(cipher_blocks[0], 4, seq_int))
 	data_cipher_values_gen = lambda: (
-			tuple(chunked(blk, 4, int.from_bytes))
+			tuple(chunked(blk, 4, seq_int))
 		for blk in cipher_blocks[1:])
 	data_cipher_values_parts = tuple(set(part_values)
 		for part_values in zip(*data_cipher_values_gen()))
@@ -72,17 +79,17 @@ def extract_key(cipher_blocks: Sequence[bytes],
 						head_cand_states[fmt][part] += 1
 
 	extract_fmt_key = lambda fmt: b''.join(
-			(cipher_value ^ head_value).to_bytes(4)
+			seq_bytes(cipher_value ^ head_value, 4)
 		for cipher_value, head_value in zip(head_cipher_values, known_heads_values[fmt]))
 	key_cands = [(extract_fmt_key(fmt), fmt)
 		for fmt, st in head_cand_states.items() if all(st)]
 	return key_cands
 
 def restore_data(ins: BinaryIO, outs: BinaryIO, key: bytes):
-	key_value = int.from_bytes(key)
+	key_value = seq_int(key)
 	byte_num = 0
 	while buf := ins.read(len(key)):
-		byte_num += outs.write((int.from_bytes(buf) ^ key_value).to_bytes(len(buf))) # FIXME: Unaligned tail
+		byte_num += outs.write(seq_bytes(seq_int(buf, len(key)) ^ key_value, len(key))[:len(buf)])
 	return byte_num
 
 
