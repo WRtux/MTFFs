@@ -39,9 +39,13 @@ KNOWN_HEADS = {
 	'MP4v2':    0x00000018_66747970_6D703432_00000000.to_bytes(16),
 	'JFIF':     0xFFD8FFE0_00104A46_49460001_01010000.to_bytes(16),
 	'MSOffice': 0xD0CF11E0_A1B11AE1_00000000_00000000.to_bytes(16),
+	'"summary': 0x53554D4D_4152590D_0A0D0A20_20207379.to_bytes(16),
 }
 
-PATTERN_DATA = {0x00000000.to_bytes(4), 0x01010101.to_bytes(4), 0xFFFFFFFF.to_bytes(4)}
+PATTERN_DATA = {
+	0x00000000.to_bytes(4), 0x01010101.to_bytes(4), 0xFFFFFFFF.to_bytes(4),
+	0x20202020.to_bytes(4),
+}
 
 def extract_key(cipher_blocks: Sequence[bytes],
 		known_heads: Mapping[str, bytes] =KNOWN_HEADS,
@@ -59,11 +63,10 @@ def extract_key(cipher_blocks: Sequence[bytes],
 	cand_values = {seq_int(data, 4) for data in data_cands}
 
 	head_cipher_values = tuple(chunked(cipher_blocks[0], 4, seq_int))
-	data_cipher_values_gen = lambda: (
-			tuple(chunked(blk, 4, seq_int))
-		for blk in cipher_blocks[1:])
-	data_cipher_values_parts = tuple(set(part_values)
-		for part_values in zip(*data_cipher_values_gen()))
+	data_cipher_values_parts = tuple(set() for part in range(len(head_cipher_values)))
+	for blk in cipher_blocks[1:]:
+		for part, cipher_value in enumerate(chunked(blk, 4, seq_int)):
+			data_cipher_values_parts[part].add(cipher_value)
 
 	head_cand_states = {
 			fmt: [0] * len(cand_heads_parts)
