@@ -1,4 +1,5 @@
 from os import PathLike
+from typing import BinaryIO
 
 FEATURES = {
 	b"AYEGTZBP": 'magic',
@@ -6,13 +7,13 @@ FEATURES = {
 	"这是个加密文件".encode('gbk'): 'note-zh-gb',
 }
 
-def check_file(path: PathLike):
-	tags = set()
-	with open(path, 'rb') as f:
-		head = f.read(0x400)
-		for match, tag in FEATURES.items():
-			if match in head: tags.add(tag)
-	return tags
+def check_file(file: PathLike | BinaryIO):
+	if isinstance(file, PathLike):
+		with open(file, 'rb') as f:
+			head = f.read(0x400)
+	else:
+		head = file.read(0x400)
+	return {tag for match, tag in FEATURES.items() if match in head}
 
 if __name__ == '__main__':
 	import os
