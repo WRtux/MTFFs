@@ -35,11 +35,16 @@ def valueset_map[K, V](items: Iterable[tuple[K, V]]) -> dict[V, set[K]]:
 
 
 KNOWN_HEADS = {
-	'MP4v1_g1': 0x00000014_66747970_6d703431_20131018.to_bytes(16),
-	'MP4v2':    0x00000018_66747970_6D703432_00000000.to_bytes(16),
-	'JFIF':     0xFFD8FFE0_00104A46_49460001_01010000.to_bytes(16),
-	'MSOffice': 0xD0CF11E0_A1B11AE1_00000000_00000000.to_bytes(16),
-	'"summary': 0x53554D4D_4152590D_0A0D0A20_20207379.to_bytes(16),
+	0x00000014_66747970_6d703431_20131018.to_bytes(16): 'MP4v1_g1',
+	0x00000018_66747970_6D703432_00000000.to_bytes(16): 'MP4v2',
+	0xFFD8FFE0_00104A46_49460001_01010000.to_bytes(16): 'JFIF',
+	0xD0CF11E0_A1B11AE1_00000000_00000000.to_bytes(16): 'MSOffice',
+#	0x52444620_04000000_642A9956_00000000.to_bytes(16): '_IMR_RDF',
+#	0x52444620_04000000_B53C9956_00000000.to_bytes(16): '_IMR_RDF',
+	**{ # XXX: Temp make-up on current design
+		(0x52444620_04000000_00009956_00000000 | i*0x10000_00000000).to_bytes(16): '_IMR_RDF'
+		for i in range(0x0000, 0xFFFF+1)},
+	0x53554D4D_4152590D_0A0D0A20_20207379.to_bytes(16): '"summary',
 }
 
 PATTERN_DATA = {
@@ -48,18 +53,19 @@ PATTERN_DATA = {
 }
 
 def extract_key(cipher_blocks: Sequence[bytes],
-		known_heads: Mapping[str, bytes] =KNOWN_HEADS,
+		known_heads: Mapping[bytes, str] =KNOWN_HEADS,
 		data_cands: Set[bytes] =PATTERN_DATA):
-	assert len(cipher_blocks[0]) == len(next(iter(known_heads.values())))
-	assert len(next(iter(data_cands))) == 4
+	block_size = len(cipher_blocks[0])
+	assert all(len(head) == block_size for head in known_heads)
+	assert all(len(data) == 4 for data in data_cands)
 	# TODO: Replace partition
 
 	known_heads_values = {
-			fmt: tuple(chunked(head, 4, seq_int))
-		for fmt, head in known_heads.items()}
+			tuple(chunked(head, 4, seq_int)): fmt
+		for head, fmt in known_heads.items()} # TODO: Remove
 	cand_heads_parts = tuple(
-			valueset_map(zip(known_heads_values.keys(), part_values))
-		for part_values in zip(*known_heads_values.values()))
+			valueset_map(zip(known_heads, part_values))
+		for part_values in zip(*known_heads_values.keys()))
 	cand_values = {seq_int(data, 4) for data in data_cands}
 
 	head_cipher_values = tuple(chunked(cipher_blocks[0], 4, seq_int))
@@ -69,23 +75,22 @@ def extract_key(cipher_blocks: Sequence[bytes],
 			data_cipher_values_parts[part].add(cipher_value)
 
 	head_cand_states = {
-			fmt: [0] * len(cand_heads_parts)
-		for fmt in known_heads.keys()}
+			head: [0] * len(cand_heads_parts)
+		for head in known_heads}
 
 	for part, cand_heads in enumerate(cand_heads_parts):
-		for head_value, fmts in cand_heads.items():
+		for head_value, heads in cand_heads.items():
 			key_value = head_cipher_values[part] ^ head_value
 			for cand_value in cand_values:
 				cipher_value = cand_value ^ key_value
 				if cipher_value in data_cipher_values_parts[part]:
-					for fmt in fmts:
-						head_cand_states[fmt][part] += 1
+					for head in heads:
+						head_cand_states[head][part] += 1
 
-	extract_fmt_key = lambda fmt: b''.join(
-			seq_bytes(cipher_value ^ head_value, 4)
-		for cipher_value, head_value in zip(head_cipher_values, known_heads_values[fmt]))
-	key_cands = [(extract_fmt_key(fmt), fmt)
-		for fmt, st in head_cand_states.items() if all(st)]
+	calc_head_key = lambda head: \
+		seq_bytes(seq_int(cipher_blocks[0], block_size) ^ seq_int(head, block_size), block_size)
+	key_cands = [(calc_head_key(head), known_heads[head])
+		for head, st in head_cand_states.items() if all(st)]
 	return key_cands
 
 def restore_data(ins: BinaryIO, outs: BinaryIO, key: bytes):

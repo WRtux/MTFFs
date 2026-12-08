@@ -301,6 +301,8 @@ class MtExtFile:
 	def __exit__(self, exc_type, exc_value, traceback) -> None:
 		self.close()
 
+	# NOTE: Required for interfacing
+	def flush(self): pass
 
 # ═══════════════════════════════════════════════════════════════════
 # MtFile
